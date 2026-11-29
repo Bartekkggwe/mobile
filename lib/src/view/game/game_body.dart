@@ -112,6 +112,11 @@ class const GameBody({
         debugPrint(
           'SEVERE: [GameBody] could not load game data; ${state.error}\n${state.stackTrace}',
         );
+        if (state.error.toString().contains('Deep Violet DV08')) {
+          return const LoadGameError(
+            'DV08: Znaleziono partię, ale WebSocket nie zwrócił szachownicy. Sprawdź aktywne gry na lichess.org.',
+          );
+        }
         return const LoadGameError('Sorry, we could not load the game. Please try again later.');
       case _GamePhase.data:
         return _PlayableGameBoard(

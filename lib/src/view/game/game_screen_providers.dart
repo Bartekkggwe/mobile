@@ -103,6 +103,7 @@ final gameScreenLoaderProvider = AsyncNotifierProvider.autoDispose
     .family<GameScreenLoaderNotifier, GameScreenState, GameScreenSource>(
       GameScreenLoaderNotifier.new,
       name: 'GameScreenLoaderProvider',
+      retry: (_, _) => null,
     );
 
 class GameScreenLoaderNotifier(final GameScreenSource source)

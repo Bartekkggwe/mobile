@@ -311,7 +311,9 @@ class _GameScreenState() extends ConsumerState<GameScreen> {
         debugPrint('SEVERE: [GameScreen] could not create game; $e\n$s');
 
         // lichess sends a 400 response if user has not allowed challenges
-        final message = e is ServerException && e.statusCode == 400
+        final message = e.toString().contains('Deep Violet DV')
+            ? LoadGameError(e.toString())
+            : e is ServerException && e.statusCode == 400
             ? LoadGameError('Could not create the game: ${e.jsonError?['error']}')
             : const LoadGameError('Sorry, we could not create the game. Please try again later.');
 

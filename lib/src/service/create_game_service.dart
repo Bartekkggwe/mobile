@@ -1,9 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
-import 'package:deep_pick/deep_pick.dart';
+import 'package:http/http.dart' as http;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:lichess_mobile/src/model/account/account_repository.dart';
-import 'package:lichess_mobile/src/model/account/ongoing_game.dart';
 import 'package:lichess_mobile/src/model/auth/auth_controller.dart';
 import 'package:lichess_mobile/src/model/challenge/challenge.dart';
 import 'package:lichess_mobile/src/model/challenge/challenge_repository.dart';
@@ -34,8 +34,9 @@ class CreateGameService(final Logger _log, {required final Ref ref, required fin
   LichessClient get lichessClient => ref.read(lichessClientProvider);
   ChallengeRepository get challengeRepository => ref.read(challengeRepositoryProvider);
 
-  /// The current lobby connection if we are creating a game from the lobby.
-  (StreamSubscription<SocketEvent>, Completer<GameSeekResponse>)? _lobbyConnection;
+  Completer<GameSeekResponse>? _boardSeekResult;
+  http.Client? _boardEventClient;
+  http.Client? _boardSeekClient;
 
   /// The current challenge connection if we are creating a game from a challenge.
   (
@@ -58,116 +59,186 @@ class CreateGameService(final Logger _log, {required final Ref ref, required fin
 
   /// Create a new game from the lobby.
   Future<GameSeekResponse> newLobbyGame(GameSeek seek) async {
+    if (_boardSeekResult != null) {
+      throw StateError('Deep Violet DV01: wyszukiwanie już trwa.');
+    }
+    final auth = ref.read(authControllerProvider);
+    if (auth == null) {
+      throw StateError('Deep Violet DV02: zaloguj się do Lichess.');
+    }
+    if (!seek.isBoardApiCompatible || seek.clock == null) {
+      throw ArgumentError('Deep Violet DV03: wybierz rapid lub classical.');
+    }
     ref.read(recentGameSeekProvider.notifier).addSeek(seek);
-    if (_lobbyConnection != null) {
-      throw StateError('Already creating a game.');
+    final result = Completer<GameSeekResponse>();
+    final eventClient = http.Client();
+    final seekClient = http.Client();
+    _boardSeekResult = result;
+    _boardEventClient = eventClient;
+    _boardSeekClient = seekClient;
+    StreamSubscription<String>? subscription;
+    final headers = {'Authorization': 'Bearer ${auth.token}'};
+    var seekSubmitted = false;
+
+    void fail(String stage, [int? status]) {
+      if (result.isCompleted) return;
+      final message = 'Deep Violet $stage${status == null ? "" : " HTTP $status"}';
+      _log.warning(message);
+      result.completeError(StateError(message));
     }
 
-    final socketPool = ref.read(socketPoolProvider);
-    final socketClient = socketPool.open(Uri(path: '/lobby/socket/v5'));
-    final client = lichessClient;
-    final signedIn = ref.read(authControllerProvider) != null;
-
-    // Snapshot existing games so the fallback never mistakes an old game for this seek.
-    Future<List<OngoingGame>> ongoingGames() async => (await client.readJson(
-      Uri(
-        path: '/api/account/playing',
-        queryParameters: {'nb': '50', '_': DateTime.now().millisecondsSinceEpoch.toString()},
-      ),
-      mapper: ongoingGamesFromServerJson,
-    )).toList();
-
-    // ensure the pending game connection is closed in any case
-    final completer = Completer<GameSeekResponse>();
-    unawaited(
-      completer.future.then<void>(
-        (_) => dispose(),
-        onError: (Object error, StackTrace stack) => dispose(),
-      ),
-    );
-
-    _lobbyConnection = (
-      socketClient.stream.listen((event) {
-        if (event.topic == 'redirect' && !completer.isCompleted) {
-          final data = event.data as Map<String, dynamic>;
-          completer.complete(GameSeekCreated(fullId: pick(data['id']).asGameFullIdOrThrow()));
-        }
-      }),
-      completer,
-    );
-
-    _log.info('Creating new online game');
-
-    // Keep the original socket redirect when available. A custom OAuth client may not
-    // receive that redirect, so signed-in users also have a Board API fallback.
-    try {
-      await socketClient.firstConnection.timeout(const Duration(seconds: 8));
-    } catch (error, stack) {
-      _log.warning('Lobby socket unavailable; trying the authenticated Board API', error, stack);
-      if (!signedIn && !completer.isCompleted) {
-        completer.completeError(error, stack);
-        return await completer.future;
-      }
-    }
-    if (completer.isCompleted) return await completer.future;
-
-    GameSeek actualSeek = seek;
-
-    // if we have a rating delta, we need to get the account to get the rating
-    // and set the rating range
-    if (seek.ratingDelta != null) {
-      final account = await ref.read(accountProvider.future);
-      if (account != null) {
-        actualSeek = actualSeek.withRatingRangeOf(account);
-      }
-    }
-
-    Set<GameFullId>? existing;
-    if (signedIn) {
+    Future<void> run() async {
+      var stage = 'DV04: pobieranie aktywnych partii';
       try {
-        existing = (await ongoingGames().timeout(const Duration(seconds: 8)))
-            .map((game) => game.fullId)
-            .toSet();
-      } catch (error, stack) {
-        _log.warning('Could not snapshot ongoing games', error, stack);
-      }
-    }
-    if (completer.isCompleted) return await completer.future;
-    try {
-      await LobbyRepository(client).createSeek(actualSeek, sri: sri);
-      // The seek response stream closes on pairing or cancellation. If the socket did not
-      // deliver a redirect, identify the newly paired game using the account endpoint.
-      if (!completer.isCompleted && existing != null) {
-        for (var attempt = 0; attempt < 4 && !completer.isCompleted; attempt++) {
-          if (attempt > 0) await Future<void>.delayed(const Duration(seconds: 1));
-          if (completer.isCompleted) break;
-          try {
-            final games = await ongoingGames().timeout(const Duration(seconds: 5));
-            final matches = games
-                .where(
-                  (game) =>
-                      game.isRealTime &&
-                      !existing!.contains(game.fullId) &&
-                      game.perf == actualSeek.perf,
-                )
-                .toList();
-            if (matches.length == 1 && !completer.isCompleted) {
-              completer.complete(GameSeekCreated(fullId: matches.single.fullId));
-            }
-          } catch (error, stack) {
-            _log.warning('Pairing fallback failed', error, stack);
+        GameSeek actualSeek = seek;
+        if (seek.ratingDelta != null) {
+          final account = await ref.read(accountProvider.future);
+          if (account != null) {
+            actualSeek = actualSeek.withRatingRangeOf(account);
           }
         }
-      }
-      if (!completer.isCompleted) completer.complete(const GameSeekCancelled());
-    } catch (e, st) {
-      _log.warning('Failed to create seek', e, st);
-      if (!completer.isCompleted) {
-        completer.completeError(e, st);
+        if (result.isCompleted) return;
+        final snapshot = await eventClient
+            .get(lichessUri('/api/account/playing', {'nb': '50'}), headers: headers)
+            .timeout(const Duration(seconds: 15));
+        if (result.isCompleted) return;
+        if (snapshot.statusCode != 200) {
+          fail(stage, snapshot.statusCode);
+          return;
+        }
+        final snapshotJson = jsonDecode(snapshot.body) as Map<String, dynamic>;
+        final existing = (snapshotJson['nowPlaying'] as List<dynamic>)
+            .whereType<Map<String, dynamic>>()
+            .map((game) => game['gameId'])
+            .toSet();
+
+        stage = 'DV05: strumień zdarzeń';
+        final eventRequest = http.Request('GET', lichessUri('/api/stream/event'))
+          ..headers.addAll(headers)
+          ..headers['Accept'] = 'application/x-ndjson';
+        final events = await eventClient.send(eventRequest).timeout(const Duration(seconds: 20));
+        if (result.isCompleted) return;
+        if (events.statusCode != 200) {
+          fail(stage, events.statusCode);
+          return;
+        }
+
+        subscription = events.stream
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())
+            .listen(
+              (line) {
+                if (line.trim().isEmpty || result.isCompleted) return;
+                try {
+                  final event = jsonDecode(line) as Map<String, dynamic>;
+                  if (event['type'] != 'gameStart' || !seekSubmitted) return;
+                  final game = event['game'] as Map<String, dynamic>;
+                  final id = game['gameId'] ?? game['id'];
+                  final fullId = game['fullId'];
+                  if (id is! String || existing.contains(id)) return;
+                  final perf = game['perf'];
+                  final perfKey = perf is Map ? perf['key'] : perf;
+                  if (perfKey != null && perfKey != actualSeek.perf.name) return;
+                  if (game['rated'] is bool && game['rated'] != actualSeek.rated) return;
+                  if (game['source'] == 'friend' ||
+                      game['source'] == 'ai' ||
+                      game['source'] == 'tournament' ||
+                      game['source'] == 'simul')
+                    return;
+                  if (fullId is! String || fullId.length != 12 || !fullId.startsWith(id)) {
+                    _log.warning(
+                      'Deep Violet DV07: gameStart bez poprawnego fullId; sprawdzam kolejkę',
+                    );
+                    return;
+                  }
+                  _log.info('Deep Violet DV07: gameStart odebrano');
+                  result.complete(GameSeekCreated(fullId: GameFullId(fullId)));
+                } catch (_) {
+                  fail('DV07: nieprawidłowe zdarzenie gry');
+                }
+              },
+              onError: (Object error, StackTrace stack) {
+                fail('DV05: zerwane połączenie zdarzeń');
+              },
+              onDone: () {
+                fail('DV05: zamknięty strumień zdarzeń');
+              },
+            );
+
+        stage = 'DV06: wysyłanie seek';
+        if (result.isCompleted) return;
+        final request = http.Request('POST', lichessUri('/api/board/seek'))
+          ..headers.addAll(headers)
+          ..bodyFields = actualSeek.requestBody;
+        seekSubmitted = true;
+        _log.info('Deep Violet DV06: rozpoczęcie wyszukiwania');
+        final response = await seekClient.send(request).timeout(const Duration(minutes: 5));
+        if (result.isCompleted) return;
+        if (response.statusCode != 200) {
+          fail(stage, response.statusCode);
+          return;
+        }
+        _log.info('Deep Violet DV06: kolejka zaakceptowana');
+        await response.stream.drain<void>().timeout(const Duration(minutes: 5));
+        if (result.isCompleted) return;
+        stage = 'DV07: brak gameStart po zamknięciu kolejki';
+        // Recover a full ID via the public account endpoint if the event lacked it.
+        for (var attempt = 0; attempt < 4 && !result.isCompleted; attempt++) {
+          await Future<void>.delayed(const Duration(seconds: 2));
+          if (result.isCompleted) return;
+          final current = await eventClient
+              .get(
+                lichessUri('/api/account/playing', {
+                  'nb': '50',
+                  '_': DateTime.now().millisecondsSinceEpoch.toString(),
+                }),
+                headers: headers,
+              )
+              .timeout(const Duration(seconds: 10));
+          if (result.isCompleted) return;
+          if (current.statusCode != 200) {
+            fail(stage, current.statusCode);
+            return;
+          }
+          final games =
+              (jsonDecode(current.body) as Map<String, dynamic>)['nowPlaying'] as List<dynamic>;
+          final matches = games.whereType<Map<String, dynamic>>().where((g) {
+            final id = g['gameId'];
+            final fullId = g['fullId'];
+            return id is String &&
+                !existing.contains(id) &&
+                fullId is String &&
+                fullId.length == 12 &&
+                fullId.startsWith(id) &&
+                g['perf'] == actualSeek.perf.name;
+          }).toList();
+          if (matches.length == 1) {
+            _log.info('Deep Violet DV07: odzyskano identyfikator partii');
+            result.complete(
+              GameSeekCreated(fullId: GameFullId(matches.single['fullId'] as String)),
+            );
+            return;
+          }
+        }
+        fail(stage);
+      } catch (_) {
+        fail(stage);
       }
     }
 
-    return await completer.future;
+    unawaited(run());
+    try {
+      return await result.future;
+    } finally {
+      eventClient.close();
+      seekClient.close();
+      await subscription?.cancel();
+      if (identical(_boardSeekResult, result)) {
+        _boardSeekResult = null;
+        _boardEventClient = null;
+        _boardSeekClient = null;
+      }
+    }
   }
 
   /// Create a new correspondence game.
@@ -339,17 +410,11 @@ class CreateGameService(final Logger _log, {required final Ref ref, required fin
 
   /// Cancel the current game creation. No-op if no active lobby seek.
   Future<void> cancelSeek() async {
-    if (_lobbyConnection == null) return;
-    _log.info('Cancelling game creation');
-    try {
-      await LobbyRepository(lichessClient).cancelSeek(sri: sri);
-      if (_lobbyConnection != null && _lobbyConnection!.$2.isCompleted == false) {
-        _lobbyConnection!.$2.complete(const GameSeekCancelled());
-      }
-    } catch (e, st) {
-      _log.warning('Failed to cancel seek: $e', e, st);
-      rethrow;
-    }
+    final result = _boardSeekResult;
+    if (result == null || result.isCompleted) return;
+    result.complete(const GameSeekCancelled());
+    _boardSeekClient?.close();
+    _boardEventClient?.close();
   }
 
   /// Cancel the current real-time challenge creation.
@@ -371,8 +436,12 @@ class CreateGameService(final Logger _log, {required final Ref ref, required fin
 
   /// Dispose the service.
   void dispose() {
-    _lobbyConnection?.$1.cancel();
-    _lobbyConnection = null;
+    final boardResult = _boardSeekResult;
+    if (boardResult != null && !boardResult.isCompleted) {
+      boardResult.complete(const GameSeekCancelled());
+    }
+    _boardSeekClient?.close();
+    _boardEventClient?.close();
     _challengePingTimer?.cancel();
     _challengeConnection?.$2.cancel();
     _challengeConnection?.$3.cancel();

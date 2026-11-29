@@ -159,7 +159,18 @@ class GameController(final GameFullId gameFullId)
       }
     });
 
-    final rawFullEvent = await fullEventCompleter.future;
+    _logger.info('Deep Violet DV08: oczekiwanie na dane szachownicy');
+    final rawFullEvent = await fullEventCompleter.future.timeout(
+      const Duration(seconds: 20),
+      onTimeout: () {
+        unawaited(_socketSubscription?.cancel());
+        _logger.warning('Deep Violet DV08: brak zdarzenia full z WebSocket');
+        throw StateError(
+          'Deep Violet DV08: znaleziono partię, ale WebSocket nie zwrócił szachownicy.',
+        );
+      },
+    );
+    _logger.info('Deep Violet DV09: otrzymano dane szachownicy');
     final fullEvent = GameFullEvent.fromJson(rawFullEvent.data as Map<String, dynamic>);
     _socketClient.version = fullEvent.socketEventVersion;
 
