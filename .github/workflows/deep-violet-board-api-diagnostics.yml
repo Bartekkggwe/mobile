@@ -1,0 +1,297 @@
+name: Deep Violet - Board API pairing and socket diagnostics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: deep-violet-main-build
+  cancel-in-progress: false
+
+jobs:
+  update-and-build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Patch verified Deep Violet sources
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          def replace_once(s, old, new):
+              if s.count(old) != 1:
+                  raise SystemExit('Patch anchor mismatch: ' + old[:100])
+              return s.replace(old, new, 1)
+
+          p = Path('lib/src/service/create_game_service.dart')
+          s = p.read_text()
+          s = replace_once(s, "import 'dart:async';", "import 'dart:async';\nimport 'dart:convert';")
+          s = replace_once(s, "import 'package:deep_pick/deep_pick.dart';", "import 'package:http/http.dart' as http;")
+          s = replace_once(s, "import 'package:lichess_mobile/src/model/account/ongoing_game.dart';\n", '')
+          a = s.index('  /// The current lobby connection')
+          b = s.index('  /// The current challenge connection', a)
+          s = s[:a] + '''  Completer<GameSeekResponse>? _boardSeekResult;
+            http.Client? _boardEventClient;
+            http.Client? _boardSeekClient;
+
+          ''' + s[b:]
+          a = s.index('  Future<GameSeekResponse> newLobbyGame(GameSeek seek) async {')
+          b = s.index('  /// Create a new correspondence game.', a)
+          s = s[:a] + '''  Future<GameSeekResponse> newLobbyGame(GameSeek seek) async {
+              if (_boardSeekResult != null) {
+                throw StateError('Deep Violet DV01: wyszukiwanie już trwa.');
+              }
+              final auth = ref.read(authControllerProvider);
+              if (auth == null) {
+                throw StateError('Deep Violet DV02: zaloguj się do Lichess.');
+              }
+              if (!seek.isBoardApiCompatible || seek.clock == null) {
+                throw ArgumentError('Deep Violet DV03: wybierz rapid lub classical.');
+              }
+              ref.read(recentGameSeekProvider.notifier).addSeek(seek);
+              final result = Completer<GameSeekResponse>();
+              final eventClient = http.Client();
+              final seekClient = http.Client();
+              _boardSeekResult = result;
+              _boardEventClient = eventClient;
+              _boardSeekClient = seekClient;
+              StreamSubscription<String>? subscription;
+              final headers = {'Authorization': 'Bearer ${auth.token}'};
+              var seekSubmitted = false;
+
+              void fail(String stage, [int? status]) {
+                if (result.isCompleted) return;
+                final message = 'Deep Violet $stage${status == null ? "" : " HTTP $status"}';
+                _log.warning(message);
+                result.completeError(StateError(message));
+              }
+
+              Future<void> run() async {
+                var stage = 'DV04: pobieranie aktywnych partii';
+                try {
+                  GameSeek actualSeek = seek;
+                  if (seek.ratingDelta != null) {
+                    final account = await ref.read(accountProvider.future);
+                    if (account != null) {
+                      actualSeek = actualSeek.withRatingRangeOf(account);
+                    }
+                  }
+                  if (result.isCompleted) return;
+                  final snapshot = await eventClient.get(
+                    lichessUri('/api/account/playing', {'nb': '50'}), headers: headers,
+                  ).timeout(const Duration(seconds: 15));
+                  if (result.isCompleted) return;
+                  if (snapshot.statusCode != 200) {
+                    fail(stage, snapshot.statusCode);
+                    return;
+                  }
+                  final snapshotJson = jsonDecode(snapshot.body) as Map<String, dynamic>;
+                  final existing = (snapshotJson['nowPlaying'] as List<dynamic>)
+                      .whereType<Map<String, dynamic>>()
+                      .map((game) => game['gameId'])
+                      .toSet();
+
+                  stage = 'DV05: strumień zdarzeń';
+                  final eventRequest = http.Request('GET', lichessUri('/api/stream/event'))
+                    ..headers.addAll(headers)
+                    ..headers['Accept'] = 'application/x-ndjson';
+                  final events = await eventClient.send(eventRequest)
+                      .timeout(const Duration(seconds: 20));
+                  if (result.isCompleted) return;
+                  if (events.statusCode != 200) {
+                    fail(stage, events.statusCode);
+                    return;
+                  }
+
+                  subscription = events.stream
+                      .transform(utf8.decoder)
+                      .transform(const LineSplitter())
+                      .listen((line) {
+                    if (line.trim().isEmpty || result.isCompleted) return;
+                    try {
+                      final event = jsonDecode(line) as Map<String, dynamic>;
+                      if (event['type'] != 'gameStart' || !seekSubmitted) return;
+                      final game = event['game'] as Map<String, dynamic>;
+                      final id = game['gameId'] ?? game['id'];
+                      final fullId = game['fullId'];
+                      if (id is! String || existing.contains(id)) return;
+                      final perf = game['perf'];
+                      final perfKey = perf is Map ? perf['key'] : perf;
+                      if (perfKey != null && perfKey != actualSeek.perf.name) return;
+                      if (game['rated'] is bool && game['rated'] != actualSeek.rated) return;
+                      if (game['source'] == 'friend' || game['source'] == 'ai' ||
+                          game['source'] == 'tournament' || game['source'] == 'simul') return;
+                      if (fullId is! String || fullId.length != 12 || !fullId.startsWith(id)) {
+                        _log.warning('Deep Violet DV07: gameStart bez poprawnego fullId; sprawdzam kolejkę');
+                        return;
+                      }
+                      _log.info('Deep Violet DV07: gameStart odebrano');
+                      result.complete(GameSeekCreated(fullId: GameFullId(fullId)));
+                    } catch (_) {
+                      fail('DV07: nieprawidłowe zdarzenie gry');
+                    }
+                  }, onError: (Object error, StackTrace stack) {
+                    fail('DV05: zerwane połączenie zdarzeń');
+                  }, onDone: () {
+                    fail('DV05: zamknięty strumień zdarzeń');
+                  });
+
+                  stage = 'DV06: wysyłanie seek';
+                  if (result.isCompleted) return;
+                  final request = http.Request('POST', lichessUri('/api/board/seek'))
+                    ..headers.addAll(headers)
+                    ..bodyFields = actualSeek.requestBody;
+                  seekSubmitted = true;
+                  _log.info('Deep Violet DV06: rozpoczęcie wyszukiwania');
+                  final response = await seekClient.send(request)
+                      .timeout(const Duration(minutes: 5));
+                  if (result.isCompleted) return;
+                  if (response.statusCode != 200) {
+                    fail(stage, response.statusCode);
+                    return;
+                  }
+                  _log.info('Deep Violet DV06: kolejka zaakceptowana');
+                  await response.stream.drain<void>().timeout(const Duration(minutes: 5));
+                  if (result.isCompleted) return;
+                  stage = 'DV07: brak gameStart po zamknięciu kolejki';
+                  // Recover a full ID via the public account endpoint if the event lacked it.
+                  for (var attempt = 0; attempt < 4 && !result.isCompleted; attempt++) {
+                    await Future<void>.delayed(const Duration(seconds: 2));
+                    if (result.isCompleted) return;
+                    final current = await eventClient.get(
+                      lichessUri('/api/account/playing', {'nb': '50', '_': DateTime.now().millisecondsSinceEpoch.toString()}),
+                      headers: headers,
+                    ).timeout(const Duration(seconds: 10));
+                    if (result.isCompleted) return;
+                    if (current.statusCode != 200) { fail(stage, current.statusCode); return; }
+                    final games = (jsonDecode(current.body) as Map<String, dynamic>)['nowPlaying'] as List<dynamic>;
+                    final matches = games.whereType<Map<String, dynamic>>().where((g) {
+                      final id = g['gameId'];
+                      final fullId = g['fullId'];
+                      return id is String && !existing.contains(id) &&
+                          fullId is String && fullId.length == 12 && fullId.startsWith(id) &&
+                          g['perf'] == actualSeek.perf.name;
+                    }).toList();
+                    if (matches.length == 1) {
+                      _log.info('Deep Violet DV07: odzyskano identyfikator partii');
+                      result.complete(GameSeekCreated(fullId: GameFullId(matches.single['fullId'] as String)));
+                      return;
+                    }
+                  }
+                  fail(stage);
+                } catch (_) {
+                  fail(stage);
+                }
+              }
+
+              unawaited(run());
+              try {
+                return await result.future;
+              } finally {
+                eventClient.close();
+                seekClient.close();
+                await subscription?.cancel();
+                if (identical(_boardSeekResult, result)) {
+                  _boardSeekResult = null;
+                  _boardEventClient = null;
+                  _boardSeekClient = null;
+                }
+              }
+            }
+
+          ''' + s[b:]
+          a = s.index('  Future<void> cancelSeek() async {')
+          b = s.index('  /// Cancel the current real-time challenge creation.', a)
+          s = s[:a] + '''  Future<void> cancelSeek() async {
+              final result = _boardSeekResult;
+              if (result == null || result.isCompleted) return;
+              result.complete(const GameSeekCancelled());
+              _boardSeekClient?.close();
+              _boardEventClient?.close();
+            }
+
+          ''' + s[b:]
+          s = replace_once(s, '    _lobbyConnection?.$1.cancel();\n    _lobbyConnection = null;', '''    final boardResult = _boardSeekResult;
+              if (boardResult != null && !boardResult.isCompleted) {
+                boardResult.complete(const GameSeekCancelled());
+              }
+              _boardSeekClient?.close();
+              _boardEventClient?.close();''')
+          p.write_text(s)
+
+          p = Path('lib/src/model/game/game_controller.dart')
+          s = p.read_text()
+          s = replace_once(s, '    final rawFullEvent = await fullEventCompleter.future;', '''    _logger.info('Deep Violet DV08: oczekiwanie na dane szachownicy');
+              final rawFullEvent = await fullEventCompleter.future.timeout(
+                const Duration(seconds: 20),
+                onTimeout: () {
+                  unawaited(_socketSubscription?.cancel());
+                  _logger.warning('Deep Violet DV08: brak zdarzenia full z WebSocket');
+                  throw StateError('Deep Violet DV08: znaleziono partię, ale WebSocket nie zwrócił szachownicy.');
+                },
+              );
+              _logger.info('Deep Violet DV09: otrzymano dane szachownicy');''')
+          p.write_text(s)
+
+          p = Path('lib/src/view/game/game_body.dart')
+          s = p.read_text()
+          s = replace_once(s, "        return const LoadGameError('Sorry, we could not load the game. Please try again later.');", '''        if (state.error.toString().contains('Deep Violet DV08')) {
+                    return const LoadGameError(
+                      'DV08: Znaleziono partię, ale WebSocket nie zwrócił szachownicy. Sprawdź aktywne gry na lichess.org.',
+                    );
+                  }
+                  return const LoadGameError('Sorry, we could not load the game. Please try again later.');''')
+          p.write_text(s)
+
+          p = Path('lib/src/view/game/game_screen.dart')
+          s = p.read_text()
+          s = replace_once(s, 'final message = e is ServerException && e.statusCode == 400', "final message = e.toString().contains('Deep Violet DV')\n            ? LoadGameError(e.toString())\n            : e is ServerException && e.statusCode == 400")
+          p.write_text(s)
+
+          p = Path('lib/src/view/game/game_screen_providers.dart')
+          s = p.read_text()
+          s = replace_once(s, "      name: 'GameScreenLoaderProvider',", "      name: 'GameScreenLoaderProvider',\n      retry: (_, _) => null,")
+          p.write_text(s)
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version-file: pubspec.yaml
+          cache: true
+      - run: flutter pub get
+      - run: dart run build_runner build
+      - name: Format and analyze changed files
+        run: |
+          files=(lib/src/service/create_game_service.dart lib/src/model/game/game_controller.dart lib/src/view/game/game_body.dart lib/src/view/game/game_screen.dart lib/src/view/game/game_screen_providers.dart)
+          dart format "${files[@]}"
+          flutter analyze --no-pub --no-fatal-warnings --no-fatal-infos "${files[@]}"
+          git diff --check
+      - name: Build one Android APK
+        run: |
+          flutter build apk --debug --dart-define=LICHESS_HOST=lichess.org --dart-define=LICHESS_WS_HOST=socket.lichess.org
+          test -s build/app/outputs/flutter-apk/app-debug.apk
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Deep-Violet-online-DV-debug
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+      - name: Save changes only after successful build
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add lib/src/service/create_game_service.dart lib/src/model/game/game_controller.dart lib/src/view/game/game_body.dart lib/src/view/game/game_screen.dart lib/src/view/game/game_screen_providers.dart
+          if ! git diff --cached --quiet; then
+            git commit -m "Fix Board API pairing and diagnose online game socket"
+            git push origin HEAD:main
+          fi
